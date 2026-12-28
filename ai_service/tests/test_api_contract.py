@@ -255,3 +255,133 @@ def test_syllabus_and_quiz_reject_empty_or_oversized_inputs(
     if limit:
         assert limit in response.json()["detail"][0]["msg"]
     provider_mock.assert_not_called()
+
+import pytest
+
+
+def _base_explain_payload() -> dict:
+    return {
+        "code": "def add(a, b):\n    return a + b\n",
+        "language": "python",
+        "mode": "explain",
+    }
+
+
+def _base_flashcard_payload() -> dict:
+    return {
+        "transcript": "Photosynthesis converts light energy into chemical energy.",
+        "count": 5,
+    }
+
+
+# --- /explain-code contract tests ---
+
+
+def test_explain_code_valid_modes(client, monkeypatch):
+    # Replace with the actual service/provider call used by the route handler.
+    monkeypatch.setattr(
+        "backend.routers.lessons.explain_code_service",
+        lambda payload: {"explanation": "Adds two numbers.", "mode": payload["mode"]},
+        raising=False,
+    )
+
+    for mode in ("explain", "debug", "optimize"):
+        response = client.post(
+            "/explain-code",
+            json={**_base_explain_payload(), "mode": mode},
+        )
+        assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"mode": "summarize"},                     # invalid mode pattern
+        {"code": "   \n\t  "},                    # whitespace-only string
+        {"code": "x" * 20001},                    # exceeds max_length=20000
+        {"language": "x" * 51},                   # exceeds max_length=50
+        {"extra_field": "not_allowed"},           # extra="forbid"
+    ],
+)
+def test_explain_code_validation_errors(client, mutation):
+    payload = {**_base_explain_payload(), **mutation}
+    response = client.post("/explain-code", json=payload)
+    assert response.status_code in (400, 422)
+
+
+def test_explain_code_provider_failure_shape(client, monkeypatch):
+    def _boom(*args, **kwargs):
+        raise RuntimeError("upstream LLM timeout")
+
+    monkeypatch.setattr(
+        "backend.routers.lessons.explain_code_service",
+        _boom,
+        raising=False,
+    )
+
+    response = client.post("/explain-code", json=_base_explain_payload())
+    assert response.status_code >= 500
+    body = response.json()
+    assert isinstance(body, dict)
+    assert any(k in body for k in ("detail", "error", "message"))
+
+
+# --- /generate-flashcards contract tests ---
+
+
+def test_generate_flashcards_valid_bounds(client, monkeypatch):
+    monkeypatch.setattr(
+        "backend.routers.lessons.generate_flashcards_service",
+        lambda payload: {
+            "cards": [
+                {
+                    "id": i + 1,
+                    "front": f"Q{i + 1}",
+                    "back": f"A{i + 1}",
+                    "hint": f"H{i + 1}",
+                }
+                for i in range(payload.get("count", 5))
+            ]
+        },
+        raising=False,
+    )
+
+    for count in (5, 10):
+        response = client.post(
+            "/generate-flashcards",
+            json={"transcript": _base_flashcard_payload()["transcript"], "count": count},
+        )
+        assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"count": 4},                             # below ge=5
+        {"count": 11},                            # above le=10
+        {"transcript": "   "},                    # whitespace-only string
+        {"transcript": "a" * 30001},              # exceeds max_length=30000
+        {"unexpected": True},                     # extra="forbid"
+    ],
+)
+def test_generate_flashcards_validation_errors(client, mutation):
+    payload = {**_base_flashcard_payload(), **mutation}
+    response = client.post("/generate-flashcards", json=payload)
+    assert response.status_code in (400, 422)
+
+
+def test_generate_flashcards_provider_failure_shape(client, monkeypatch):
+    def _boom(*args, **kwargs):
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(
+        "backend.routers.lessons.generate_flashcards_service",
+        _boom,
+        raising=False,
+    )
+
+    response = client.post("/generate-flashcards", json=_base_flashcard_payload())
+    assert response.status_code >= 500
+    body = response.json()
+    assert isinstance(body, dict)
+    assert any(k in body for k in ("detail", "error", "message"))
